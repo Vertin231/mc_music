@@ -1,534 +1,186 @@
 package com.example.midipack.generator;
 
+import com.example.midipack.generator.datapack.DatapackFunctionWriter;
+import com.example.midipack.generator.redstone.RedstoneCircuitPlanner;
+import com.example.midipack.instruments.mapping.GmInstrumentCatalog;
+import com.example.midipack.instruments.mapping.OutOfRangePolicy;
+import com.example.midipack.instruments.mapping.PitchMapper;
+import com.example.midipack.instruments.mapping.PitchMappingResult;
+import com.example.midipack.instruments.mapping.PitchRange;
+import com.example.midipack.midi.MidiParser;
 import com.example.midipack.midi.NoteEvent;
+import com.example.midipack.music.model.PartId;
+import com.example.midipack.music.model.Score;
 import net.minecraft.util.math.BlockPos;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 
 /**
- * Generates datapacks. The note-block backend is a physical repeater chain:
- * one pulse enters each Track + Channel lane, repeaters encode elapsed time,
- * and redstone dust branches power note blocks for simultaneous chords.
- *
- * Repeater timing is quantized to even game ticks. Distinct event times are
- * separated by at least 6 game ticks to keep pulses distinct.
+ * Datapack generation facade for both {@code PLAYSOUND} and {@code NOTE_BLOCK} backends.
+ * Delegates redstone geometry/timing to {@link RedstoneCircuitPlanner} and function tree I/O
+ * to {@link DatapackFunctionWriter}.
  */
 public final class DatapackGenerator {
     public enum Backend { PLAYSOUND, NOTE_BLOCK }
 
-    public static final int MAX_PARTS = 64;
-    public static final int MAX_PHYSICAL_NOTES = 25_000;
-    public static final int MAX_PHYSICAL_REPEATERS = 50_000;
-    public static final int MAX_CHORD_NOTES = 28;
-    private static final int DISPATCH_SEGMENT_TICKS = 256;
-    private static final int PHYSICAL_SUSTAIN_INTERVAL = 6; // 300 ms, matching minimum circuit spacing
+    public static final int MAX_PARTS = RedstoneCircuitPlanner.MAX_PARTS;
+    public static final int MAX_PHYSICAL_NOTES = RedstoneCircuitPlanner.MAX_PHYSICAL_NOTES;
+    public static final int MAX_PHYSICAL_REPEATERS = RedstoneCircuitPlanner.MAX_PHYSICAL_REPEATERS;
+    public static final int MAX_CHORD_NOTES = RedstoneCircuitPlanner.MAX_CHORD_NOTES;
+    private static final int PLAYSOUND_SUSTAIN_INTERVAL = 6;
 
-    private record Part(int track, int channel) implements Comparable<Part> {
-        @Override
-        public int compareTo(Part other) {
-            int byTrack = Integer.compare(track, other.track);
-            return byTrack != 0 ? byTrack : Integer.compare(channel, other.channel);
-        }
-    }
+    public record GenerationReport(
+            String namespace,
+            int inputNoteCount,
+            int outOfRangeNotes,
+            RedstoneCircuitPlanner.Plan redstonePlan
+    ) {}
 
     private DatapackGenerator() {}
 
-    private static Part part(NoteEvent note) {
-        return new Part(note.track(), note.channel());
-    }
-
     public static int countParts(List<NoteEvent> events) {
-        return (int) events.stream().map(DatapackGenerator::part).distinct().count();
-    }
-
-    public static int maxPartSize(List<NoteEvent> events) {
-        Map<Part, Integer> counts = new HashMap<>();
-        int max = 0;
-        for (NoteEvent note : events) {
-            int count = counts.merge(part(note), 1, Integer::sum);
-            max = Math.max(max, count);
-        }
-        return max;
+        return (int) events.stream()
+                .map(n -> new PartId(n.track(), n.channel()))
+                .distinct()
+                .count();
     }
 
     public static String generate(Path datapacksDir, String sourceName, List<NoteEvent> events,
                                   Backend backend, BlockPos origin) throws IOException {
+        return generateDetailed(datapacksDir, sourceName, events, backend, origin,
+                OutOfRangePolicy.OCTAVE_FOLD, false).namespace();
+    }
+
+    public static GenerationReport generateFromScore(Path datapacksDir, String sourceName, Score score,
+                                                     Backend backend, BlockPos origin,
+                                                     OutOfRangePolicy pitchPolicy,
+                                                     boolean retriggerPhysicalSustain) throws IOException {
+        List<NoteEvent> events = MidiParser.toLegacyEvents(score);
+        return generateDetailed(datapacksDir, sourceName, events, backend, origin,
+                pitchPolicy, retriggerPhysicalSustain);
+    }
+
+    public static GenerationReport generateDetailed(Path datapacksDir, String sourceName, List<NoteEvent> events,
+                                                    Backend backend, BlockPos origin,
+                                                    OutOfRangePolicy pitchPolicy,
+                                                    boolean retriggerPhysicalSustain) throws IOException {
         if (events.isEmpty()) throw new IllegalArgumentException("Cannot generate an empty datapack.");
         if (countParts(events) > MAX_PARTS) {
             throw new IllegalArgumentException("声部数量超过限制：最多支持 " + MAX_PARTS + " 条并行轨道。");
         }
-        List<NoteEvent> physicalEvents = backend == Backend.NOTE_BLOCK ? expandPhysicalSustain(events) : events;
-        if (backend == Backend.NOTE_BLOCK && physicalEvents.size() > MAX_PHYSICAL_NOTES) {
-            throw new IllegalArgumentException("音符盒轨道最多支持 " + MAX_PHYSICAL_NOTES
-                    + " 个音符事件；当前文件包含 " + events.size() + " 个。");
-        }
-        if (backend == Backend.NOTE_BLOCK && totalPhysicalRepeaterCount(events) > MAX_PHYSICAL_REPEATERS) {
-            throw new IllegalArgumentException("实体红石线路需要的中继器超过安全上限 "
-                    + MAX_PHYSICAL_REPEATERS + " 个。");
-        }
-        if (backend == Backend.NOTE_BLOCK && maxChordSize(events) > MAX_CHORD_NOTES) {
-            throw new IllegalArgumentException("单个同时发声的和弦最多支持 " + MAX_CHORD_NOTES
-                    + " 个音符；当前和弦包含 " + maxChordSize(events) + " 个。");
-        }
 
-        String slug = sourceName.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_")
-                .replaceAll("_+", "_");
-        if (slug.isBlank()) slug = "song";
-        if (!Character.isLetter(slug.charAt(0)) && slug.charAt(0) != '_') slug = "song_" + slug;
-        if (slug.length() > 52) slug = slug.substring(0, 52);
         String suffix = backend == Backend.PLAYSOUND ? "_sound" : "_blocks";
-        String namespace = "midi_" + slug + suffix;
-        if (namespace.length() > 64) namespace = namespace.substring(0, 64);
+        String namespace = DatapackFunctionWriter.sanitizeNamespace(sourceName, suffix);
+        DatapackFunctionWriter.writePackScaffold(datapacksDir, namespace, "MIDI generated by MIDI Pack");
 
-        Path root = datapacksDir.resolve(namespace).normalize();
-        if (!root.startsWith(datapacksDir.normalize())) {
-            throw new IllegalArgumentException("Invalid datapack path.");
-        }
-        Path functions = root.resolve("data").resolve(namespace).resolve("functions");
-        Path notesDir = functions.resolve("notes");
-        Files.createDirectories(notesDir);
-        Files.createDirectories(functions.resolve("dispatch"));
-        Files.createDirectories(root.resolve("data/minecraft/tags/functions"));
+        Path functions = datapacksDir.resolve(namespace).normalize()
+                .resolve("data").resolve(namespace).resolve("functions");
+        String clockObjective = DatapackFunctionWriter.objective(namespace);
+        String activeObjective = DatapackFunctionWriter.playingObjective(namespace);
 
-        write(root.resolve("pack.mcmeta"), """
-                {
-                  "pack": {
-                    "pack_format": 26,
-                    "description": "MIDI generated by MIDI Pack"
-                  }
-                }
-                """);
-        write(root.resolve("data/minecraft/tags/functions/load.json"),
-                "{\"values\":[\"" + namespace + ":load\"]}");
-        write(root.resolve("data/minecraft/tags/functions/tick.json"),
-                "{\"values\":[\"" + namespace + ":tick\"]}");
-
-        String clockObjective = objective(namespace);
-        String activeObjective = playing(namespace);
-        write(functions.resolve("load.mcfunction"),
+        DatapackFunctionWriter.write(functions.resolve("load.mcfunction"),
                 "scoreboard objectives add " + clockObjective + " dummy\n"
                         + "scoreboard objectives add " + activeObjective + " dummy\n"
                         + "scoreboard players set #active " + activeObjective + " 0\n");
 
-        NavigableMap<Integer, List<String>> commands = new TreeMap<>();
-        int maxTick = events.stream().mapToInt(n -> n.mcTick() + n.durationTicks()).max().orElse(0);
-
         if (backend == Backend.PLAYSOUND) {
-            // Approximate sustain by retriggering every 6 game ticks (300 ms).
-            // This is tremolo-like, not true MIDI note-off control.
-            for (NoteEvent note : events) {
-                int end = note.mcTick() + Math.max(1, note.durationTicks());
-                for (int t = note.mcTick(); t < end; t += PHYSICAL_SUSTAIN_INTERVAL) {
-                    commands.computeIfAbsent(t, ignored -> new ArrayList<>()).add(
-                            String.format(Locale.ROOT, "playsound %s record @s ~ ~ ~ %.3f %.5f",
-                                    soundFor(note), Math.max(0.05, note.velocity() / 127.0),
-                                    soundPitch(note.midiNote())));
-                }
-            }
-            write(functions.resolve("play.mcfunction"),
-                    "scoreboard players set @s " + clockObjective + " 0\n"
-                            + "scoreboard players set @s " + activeObjective + " 1\n");
-            write(functions.resolve("stop.mcfunction"),
-                    "scoreboard players set @s " + activeObjective + " 0\n"
-                            + "scoreboard players set @s " + clockObjective + " 0\n"
-                            + "stopsound @s record\n");
-            write(functions.resolve("tick.mcfunction"),
-                    "execute as @a[scores={" + activeObjective + "=1}] at @s run function "
-                            + namespace + ":dispatch\n"
-                            + "execute as @a[scores={" + activeObjective + "=1}] run scoreboard players add @s "
-                            + clockObjective + " 1\n"
-                            + "execute as @a[scores={" + activeObjective + "=1," + clockObjective + "="
-                            + (maxTick + 2) + "..}] run function " + namespace + ":stop\n");
-            writeDispatch(functions, namespace, commands, "@s", clockObjective);
-        } else {
-            SortedMap<Part, List<NoteEvent>> byPart = new TreeMap<>();
-            for (NoteEvent note : physicalEvents) {
-                byPart.computeIfAbsent(part(note), ignored -> new ArrayList<>()).add(note);
-            }
-
-            int laneSpacing = chordRadius(maxChordSize(events)) * 2 + 2;
-            String inputPosition = (origin.getX() - 1) + " " + (origin.getY() + 1)
-                    + " " + origin.getZ();
-            StringBuilder setup = new StringBuilder();
-            int lane = 0;
-
-            for (Map.Entry<Part, List<NoteEvent>> entry : byPart.entrySet()) {
-                NavigableMap<Integer, List<NoteEvent>> byTick = new TreeMap<>();
-                for (NoteEvent note : entry.getValue()) {
-                    byTick.computeIfAbsent(note.mcTick(), ignored -> new ArrayList<>()).add(note);
-                }
-
-                int z = origin.getZ() + lane * laneSpacing;
-                int repeaterX = origin.getX();
-                Integer previousMidiTick = null;
-
-                for (Map.Entry<Integer, List<NoteEvent>> eventEntry : byTick.entrySet()) {
-                    List<NoteEvent> chord = eventEntry.getValue();
-                    chord.sort(Comparator.comparingInt(NoteEvent::midiNote)
-                            .thenComparingInt(NoteEvent::program)
-                            .thenComparingInt(NoteEvent::velocity));
-
-                    if (previousMidiTick == null) {
-                        appendRepeaterStage(setup, repeaterX, origin.getY(), z, 1, chord);
-                        repeaterX += 3;
-                    } else {
-                        int gap = quantizedGap(eventEntry.getKey() - previousMidiTick);
-                        List<Integer> delays = repeaterDelays(gap);
-                        for (int i = 0; i < delays.size(); i++) {
-                            List<NoteEvent> stageNotes = i == delays.size() - 1 ? chord : List.of();
-                            appendRepeaterStage(setup, repeaterX, origin.getY(), z,
-                                    delays.get(i), stageNotes);
-                            repeaterX += 3;
-                        }
-                    }
-                    previousMidiTick = eventEntry.getKey();
-                }
-                lane++;
-            }
-
-            write(functions.resolve("setup.mcfunction"), setup.toString());
-            write(functions.resolve("stop.mcfunction"),
-                    "scoreboard players set #active " + activeObjective + " 0\n"
-                            + "scoreboard players set #clock " + clockObjective + " 0\n"
-                            + "setblock " + inputPosition + " minecraft:air replace\n");
-            write(functions.resolve("play.mcfunction"),
-                    "scoreboard players set #active " + activeObjective + " 0\n"
-                            + "scoreboard players set #clock " + clockObjective + " 0\n"
-                            + "function " + namespace + ":setup\n"
-                            + "setblock " + inputPosition + " minecraft:redstone_block replace\n"
-                            + "scoreboard players set #active " + activeObjective + " 1\n");
-            write(functions.resolve("tick.mcfunction"),
-                    "execute if score #active " + activeObjective + " matches 1 run scoreboard players add #clock "
-                            + clockObjective + " 1\n"
-                            + "execute if score #active " + activeObjective + " matches 1 if score #clock "
-                            + clockObjective + " matches 4.. run setblock " + inputPosition
-                            + " minecraft:air replace\n"
-                            + "execute if score #active " + activeObjective + " matches 1 if score #clock "
-                            + clockObjective + " matches 4.. run scoreboard players set #active "
-                            + activeObjective + " 0\n");
+            int outOfRange = writePlaysoundDatapack(functions, namespace, clockObjective, activeObjective,
+                    events, pitchPolicy);
+            return new GenerationReport(namespace, events.size(), outOfRange, null);
         }
 
-        return namespace;
+        RedstoneCircuitPlanner.Plan plan = RedstoneCircuitPlanner.plan(
+                events, origin, pitchPolicy, retriggerPhysicalSustain);
+        writeRedstoneDatapack(functions, namespace, clockObjective, activeObjective, plan);
+        return new GenerationReport(namespace, events.size(), plan.outOfRangeNotes(), plan);
     }
 
-    /** Expand long MIDI notes into retrigger attacks for the physical note-block backend. */
-    private static List<NoteEvent> expandPhysicalSustain(List<NoteEvent> events) {
-        List<NoteEvent> expanded = new ArrayList<>();
+    private static int writePlaysoundDatapack(Path functions, String namespace, String clockObjective,
+                                              String activeObjective, List<NoteEvent> events,
+                                              OutOfRangePolicy pitchPolicy) throws IOException {
+        NavigableMap<Integer, List<String>> commands = new TreeMap<>();
+        int maxTick = 0;
+        int outOfRange = 0;
+
         for (NoteEvent note : events) {
-            expanded.add(note);
-            long end = (long) note.mcTick() + Math.max(1, note.durationTicks());
-            for (long tick = (long) note.mcTick() + PHYSICAL_SUSTAIN_INTERVAL;
-                 tick < end; tick += PHYSICAL_SUSTAIN_INTERVAL) {
-                if (expanded.size() >= MAX_PHYSICAL_NOTES)
-                    throw new IllegalArgumentException("延音重触发后事件数超过实体音符盒安全上限 " + MAX_PHYSICAL_NOTES + "。");
-                expanded.add(new NoteEvent((int) tick, 1, note.track(), note.channel(), note.program(),
-                        note.midiNote(), note.velocity()));
+            PitchMappingResult mapped = PitchMapper.map(note.midiNote(), PitchRange.VANILLA_NOTEBLOCK, pitchPolicy);
+            if (!mapped.inNativeRange()) outOfRange++;
+            if (!mapped.isPlayable()) continue;
+
+            String nbInstrument = GmInstrumentCatalog.toVanillaNoteBlockInstrument(
+                    note.channel(), note.program(), mapped.mappedMidiNote());
+            String soundEvent = GmInstrumentCatalog.toVanillaSoundEvent(nbInstrument);
+            double pitchRatio = Math.pow(2.0, (mapped.mappedMidiNote() - 66) / 12.0);
+            double volume = Math.max(0.05, note.velocity() / 127.0);
+
+            int end = note.mcTick() + Math.max(1, note.durationTicks());
+            maxTick = Math.max(maxTick, end);
+            for (int t = note.mcTick(); t < end; t += PLAYSOUND_SUSTAIN_INTERVAL) {
+                commands.computeIfAbsent(t, ignored -> new ArrayList<>()).add(
+                        String.format(Locale.ROOT, "playsound %s record @s ~ ~ ~ %.3f %.5f",
+                                soundEvent, volume, pitchRatio));
             }
         }
-        return expanded;
+
+        DatapackFunctionWriter.write(functions.resolve("play.mcfunction"),
+                "scoreboard players set @s " + clockObjective + " 0\n"
+                        + "scoreboard players set @s " + activeObjective + " 1\n");
+        DatapackFunctionWriter.write(functions.resolve("stop.mcfunction"),
+                "scoreboard players set @s " + activeObjective + " 0\n"
+                        + "scoreboard players set @s " + clockObjective + " 0\n"
+                        + "stopsound @s record\n");
+        DatapackFunctionWriter.write(functions.resolve("tick.mcfunction"),
+                "execute as @a[scores={" + activeObjective + "=1}] at @s run function "
+                        + namespace + ":dispatch\n"
+                        + "execute as @a[scores={" + activeObjective + "=1}] run scoreboard players add @s "
+                        + clockObjective + " 1\n"
+                        + "execute as @a[scores={" + activeObjective + "=1," + clockObjective + "="
+                        + (maxTick + 2) + "..}] run function " + namespace + ":stop\n");
+        DatapackFunctionWriter.writeDispatchTree(functions, namespace, commands, "@s", clockObjective);
+        return outOfRange;
     }
 
-    public static int maxChordSize(List<NoteEvent> events) {
-        Map<Part, Map<Integer, Integer>> counts = new HashMap<>();
-        int max = 1;
-        for (NoteEvent note : expandPhysicalSustain(events)) {
-            int count = counts.computeIfAbsent(part(note), ignored -> new HashMap<>())
-                    .merge(note.mcTick(), 1, Integer::sum);
-            max = Math.max(max, count);
-        }
-        return max;
-    }
+    private static void writeRedstoneDatapack(Path functions, String namespace, String clockObjective,
+                                              String activeObjective, RedstoneCircuitPlanner.Plan plan)
+            throws IOException {
+        DatapackFunctionWriter.write(functions.resolve("setup.mcfunction"), plan.buildSetupScript());
 
-    public static int totalPhysicalRepeaterCount(List<NoteEvent> events) {
-        Map<Part, SortedSet<Integer>> ticks = new HashMap<>();
-        for (NoteEvent note : expandPhysicalSustain(events)) {
-            ticks.computeIfAbsent(part(note), ignored -> new TreeSet<>()).add(note.mcTick());
-        }
-        int total = 0;
-        for (SortedSet<Integer> laneTicks : ticks.values()) {
-            Integer previous = null;
-            for (int tick : laneTicks) {
-                if (previous == null) total++;
-                else total += (quantizedGap(tick - previous) + 7) / 8;
-                previous = tick;
-            }
-        }
-        return total;
-    }
-
-    public static int maxPhysicalRepeaterCount(List<NoteEvent> events) {
-        Map<Part, SortedSet<Integer>> ticks = new HashMap<>();
-        for (NoteEvent note : expandPhysicalSustain(events)) {
-            ticks.computeIfAbsent(part(note), ignored -> new TreeSet<>()).add(note.mcTick());
-        }
-        int maximum = 0;
-        for (SortedSet<Integer> laneTicks : ticks.values()) {
-            int count = 0;
-            Integer previous = null;
-            for (int tick : laneTicks) {
-                if (previous == null) count++;
-                else count += (quantizedGap(tick - previous) + 7) / 8;
-                previous = tick;
-            }
-            maximum = Math.max(maximum, count);
-        }
-        return maximum;
-    }
-
-    private static int quantizedGap(int midiGap) {
-        return Math.max(6, ((midiGap + 1) / 2) * 2);
-    }
-
-    private static List<Integer> repeaterDelays(int gameTicks) {
-        List<Integer> delays = new ArrayList<>();
-        int remaining = gameTicks;
-        while (remaining > 8) {
-            delays.add(4);
-            remaining -= 8;
-        }
-        delays.add(remaining / 2);
-        return delays;
-    }
-
-    private static int chordRadius(int chordSize) {
-        return (chordSize + 1) / 2;
-    }
-
-    private static void appendRepeaterStage(StringBuilder setup, int x, int y, int z,
-                                            int delay, List<NoteEvent> chord) {
-        int radius = chordRadius(Math.max(1, chord.size()));
-
-        // All components share a flat, supported floor. The repeater points east.
-        setup.append("setblock ").append(x).append(' ').append(y).append(' ').append(z)
-                .append(" minecraft:stone keep\n");
-        setup.append("setblock ").append(x).append(' ').append(y + 1).append(' ').append(z)
-                .append(" minecraft:repeater[delay=").append(delay).append(",facing=east] keep\n");
-
-        // The repeater directly powers the first dust. The second dust continues
-        // the centre line into the next repeater at x + 3.
-        if (chord.isEmpty()) {
-            for (int dx = 1; dx <= 2; dx++) {
-                setup.append("setblock ").append(x + dx).append(' ').append(y).append(' ').append(z)
-                        .append(" minecraft:stone keep\n");
-                setup.append("setblock ").append(x + dx).append(' ').append(y + 1).append(' ').append(z)
-                        .append(" minecraft:redstone_wire keep\n");
-            }
-            return;
+        StringBuilder clearInputs = new StringBuilder();
+        StringBuilder placeInputs = new StringBuilder();
+        for (BlockPos pos : plan.startPositions()) {
+            String coords = pos.getX() + " " + pos.getY() + " " + pos.getZ();
+            clearInputs.append("setblock ").append(coords).append(" minecraft:air replace\n");
+            placeInputs.append("setblock ").append(coords).append(" minecraft:redstone_block replace\n");
         }
 
-        // A continuous transverse dust bus distributes one pulse to the chord.
-        // Note blocks sit beside the bus (not on top of it), so no wire is overwritten.
-        for (int offset = -radius; offset <= radius; offset++) {
-            setup.append("setblock ").append(x + 1).append(' ').append(y).append(' ').append(z + offset)
-                    .append(" minecraft:stone keep\n");
-            setup.append("setblock ").append(x + 1).append(' ').append(y + 1).append(' ').append(z + offset)
-                    .append(" minecraft:redstone_wire keep\n");
+        DatapackFunctionWriter.write(functions.resolve("stop.mcfunction"),
+                "scoreboard players set #active " + activeObjective + " 0\n"
+                        + "scoreboard players set #clock " + clockObjective + " 0\n"
+                        + clearInputs);
+
+        DatapackFunctionWriter.write(functions.resolve("play.mcfunction"),
+                "scoreboard players set #active " + activeObjective + " 0\n"
+                        + "scoreboard players set #clock " + clockObjective + " 0\n"
+                        + "function " + namespace + ":setup\n"
+                        + placeInputs
+                        + "scoreboard players set #active " + activeObjective + " 1\n");
+
+        StringBuilder tick = new StringBuilder();
+        tick.append("execute if score #active ").append(activeObjective)
+                .append(" matches 1 run scoreboard players add #clock ").append(clockObjective).append(" 1\n");
+        for (BlockPos pos : plan.startPositions()) {
+            tick.append("execute if score #active ").append(activeObjective)
+                    .append(" matches 1 if score #clock ").append(clockObjective)
+                    .append(" matches 4.. run setblock ")
+                    .append(pos.getX()).append(' ').append(pos.getY()).append(' ').append(pos.getZ())
+                    .append(" minecraft:air replace\n");
         }
+        tick.append("execute if score #active ").append(activeObjective)
+                .append(" matches 1 if score #clock ").append(clockObjective)
+                .append(" matches 4.. run scoreboard players set #active ").append(activeObjective).append(" 0\n");
 
-        // The centre wire continues straight to the next repeater.
-        setup.append("setblock ").append(x + 2).append(' ').append(y).append(' ').append(z)
-                .append(" minecraft:stone keep\n");
-        setup.append("setblock ").append(x + 2).append(' ').append(y + 1).append(' ').append(z)
-                .append(" minecraft:redstone_wire keep\n");
-
-        // Lamp is placed beside the end of the bus, with its own solid support.
-        setup.append("setblock ").append(x + 1).append(' ').append(y).append(' ').append(z - radius - 1)
-                .append(" minecraft:stone keep\n");
-        setup.append("setblock ").append(x + 1).append(' ').append(y + 1).append(' ').append(z - radius - 1)
-                .append(" minecraft:redstone_lamp keep\n");
-
-        for (int i = 0; i < chord.size(); i++) {
-            NoteEvent note = chord.get(i);
-            int offset = i / 2 + 1;
-            int branchZ = z + ((i % 2 == 0) ? offset : -offset);
-
-            // Put the note block directly in line with the dust bus.
-            // The dust at (x + 1, y + 1, branchZ) touches and powers the
-            // note block at (x + 2, y + 1, branchZ); no branch repeater is used.
-            // The instrument block sits directly below the note block.
-            // Falling-block bases such as sand get an extra stone support.
-            setup.append("setblock ").append(x + 2).append(' ').append(y).append(' ').append(branchZ)
-                    .append(' ').append(baseBlock(blockInstrument(note))).append(" keep\n");
-            if ("minecraft:sand".equals(baseBlock(blockInstrument(note)))) {
-                setup.append("setblock ").append(x + 2).append(' ').append(y - 1).append(' ').append(branchZ)
-                        .append(" minecraft:stone keep\n");
-            }
-            appendNoteBlock(setup, x + 2, y + 1, branchZ, note);
-        }
-    }
-
-    private static void appendNoteBlock(StringBuilder setup, int x, int y, int z, NoteEvent note) {
-        setup.append("setblock ").append(x).append(' ').append(y).append(' ').append(z)
-                .append(" minecraft:note_block[instrument=").append(blockInstrument(note))
-                .append(",note=").append(foldNote(note.midiNote()))
-                .append(",powered=false] keep\n");
-    }
-
-    /**
-     * Group event ticks into small time windows, then build a balanced tree
-     * over those windows. This bounds per-tick dispatch work while avoiding
-     * a huge flat function for long MIDI files.
-     */
-    private static void writeDispatch(Path functions, String namespace,
-                                      NavigableMap<Integer, List<String>> commands,
-                                      String scoreHolder, String objective) throws IOException {
-        if (commands.isEmpty()) {
-            write(functions.resolve("dispatch.mcfunction"), "");
-            return;
-        }
-
-        NavigableMap<Integer, List<Integer>> segmentTicks = new TreeMap<>();
-        for (int tick : commands.keySet()) {
-            segmentTicks.computeIfAbsent(tick / DISPATCH_SEGMENT_TICKS,
-                    ignored -> new ArrayList<>()).add(tick);
-        }
-
-        for (Map.Entry<Integer, List<Integer>> segment : segmentTicks.entrySet()) {
-            List<String> lines = new ArrayList<>();
-            for (int tick : segment.getValue()) {
-                lines.add("execute if score " + scoreHolder + " " + objective + " matches "
-                        + tick + " run function " + namespace + ":notes/t_" + tick);
-            }
-            write(functions.resolve("dispatch/s_" + segment.getKey() + ".mcfunction"),
-                    String.join("\n", lines) + "\n");
-        }
-
-        List<Integer> segmentIds = new ArrayList<>(segmentTicks.keySet());
-        int[] nextNodeId = {0};
-        String rootTarget = buildDispatchNode(functions, namespace, segmentIds,
-                scoreHolder, objective, nextNodeId);
-        int minTick = segmentIds.get(0) * DISPATCH_SEGMENT_TICKS;
-        int maxTick = segmentIds.get(segmentIds.size() - 1) * DISPATCH_SEGMENT_TICKS
-                + DISPATCH_SEGMENT_TICKS - 1;
-        write(functions.resolve("dispatch.mcfunction"),
-                "execute if score " + scoreHolder + " " + objective + " matches "
-                        + minTick + ".." + maxTick + " run " + rootTarget + "\n");
-
-        for (Map.Entry<Integer, List<String>> entry : commands.entrySet()) {
-            write(functions.resolve("notes/t_" + entry.getKey() + ".mcfunction"),
-                    String.join("\n", entry.getValue()) + "\n");
-        }
-    }
-
-    /**
-     * Returns a function command target. Leaves point to a time-window
-     * dispatcher; internal nodes divide the scoreboard clock range in half.
-     */
-    private static String buildDispatchNode(Path functions, String namespace, List<Integer> segments,
-                                            String scoreHolder, String objective,
-                                            int[] nextNodeId) throws IOException {
-        if (segments.size() == 1) {
-            return "function " + namespace + ":dispatch/s_" + segments.get(0);
-        }
-
-        int middle = segments.size() / 2;
-        int pivot = segments.get(middle);
-        int pivotStart = pivot * DISPATCH_SEGMENT_TICKS;
-        int pivotEnd = pivotStart + DISPATCH_SEGMENT_TICKS - 1;
-        int nodeId = nextNodeId[0]++;
-        List<String> lines = new ArrayList<>();
-
-        if (middle > 0) {
-            String left = buildDispatchNode(functions, namespace, segments.subList(0, middle),
-                    scoreHolder, objective, nextNodeId);
-            int leftStart = segments.get(0) * DISPATCH_SEGMENT_TICKS;
-            lines.add("execute if score " + scoreHolder + " " + objective + " matches "
-                    + leftStart + ".." + (pivotStart - 1) + " run " + left);
-        }
-
-        lines.add("execute if score " + scoreHolder + " " + objective + " matches "
-                + pivotStart + ".." + pivotEnd + " run function "
-                + namespace + ":dispatch/s_" + pivot);
-
-        if (middle + 1 < segments.size()) {
-            String right = buildDispatchNode(functions, namespace,
-                    segments.subList(middle + 1, segments.size()), scoreHolder, objective, nextNodeId);
-            int rightEnd = segments.get(segments.size() - 1) * DISPATCH_SEGMENT_TICKS
-                    + DISPATCH_SEGMENT_TICKS - 1;
-            lines.add("execute if score " + scoreHolder + " " + objective + " matches "
-                    + (pivotEnd + 1) + ".." + rightEnd + " run " + right);
-        }
-
-        write(functions.resolve("dispatch/n_" + nodeId + ".mcfunction"),
-                String.join("\n", lines) + "\n");
-        return "function " + namespace + ":dispatch/n_" + nodeId;
-    }
-
-    private static String objective(String namespace) {
-        return "mt_" + String.format(Locale.ROOT, "%08x", namespace.hashCode());
-    }
-
-    private static String playing(String namespace) {
-        return objective(namespace) + "p";
-    }
-
-    private static String pos(BlockPos pos) {
-        return pos.getX() + " " + pos.getY() + " " + pos.getZ();
-    }
-
-    private static void write(Path path, String content) throws IOException {
-        Files.createDirectories(path.getParent());
-        Files.writeString(path, content, StandardCharsets.UTF_8);
-    }
-
-    private static String soundFor(NoteEvent note) {
-        if (note.channel() == 9) {
-            int pitch = note.midiNote();
-            if (pitch == 35 || pitch == 36) return "minecraft:block.note_block.basedrum";
-            if (pitch == 38 || pitch == 40 || pitch == 37) return "minecraft:block.note_block.snare";
-            return "minecraft:block.note_block.hat";
-        }
-        int program = note.program();
-        if (program >= 32 && program <= 39) return "minecraft:block.note_block.bass";
-        if (program >= 24 && program <= 31) return "minecraft:block.note_block.guitar";
-        if (program >= 72 && program <= 79) return "minecraft:block.note_block.flute";
-        if (program >= 8 && program <= 15) return "minecraft:block.note_block.bell";
-        return "minecraft:block.note_block.harp";
-    }
-
-    private static double soundPitch(int midi) {
-        int pitch = midi;
-        while (pitch < 54) pitch += 12;
-        while (pitch > 78) pitch -= 12;
-        return Math.pow(2.0, (pitch - 66) / 12.0);
-    }
-
-    private static String blockInstrument(NoteEvent note) {
-        if (note.channel() == 9) {
-            int pitch = note.midiNote();
-            if (pitch == 35 || pitch == 36) return "basedrum";
-            if (pitch == 38 || pitch == 40 || pitch == 37) return "snare";
-            return "hat";
-        }
-        int program = note.program();
-        if (program >= 32 && program <= 39) return "bass";
-        if (program >= 24 && program <= 31) return "guitar";
-        if (program >= 72 && program <= 79) return "flute";
-        if (program >= 8 && program <= 15) return "bell";
-        return "harp";
-    }
-
-    private static String baseBlock(String instrument) {
-        return switch (instrument) {
-            case "bass" -> "minecraft:oak_planks";
-            case "guitar" -> "minecraft:white_wool";
-            case "flute" -> "minecraft:clay";
-            case "bell" -> "minecraft:gold_block";
-            case "basedrum" -> "minecraft:stone";
-            case "snare" -> "minecraft:sand";
-            case "hat" -> "minecraft:glass";
-            default -> "minecraft:dirt";
-        };
-    }
-
-    private static int foldNote(int midi) {
-        int pitch = midi;
-        while (pitch < 54) pitch += 12;
-        while (pitch > 78) pitch -= 12;
-        return pitch - 54;
+        DatapackFunctionWriter.write(functions.resolve("tick.mcfunction"), tick.toString());
     }
 }
