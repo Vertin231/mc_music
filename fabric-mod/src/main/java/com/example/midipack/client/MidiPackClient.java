@@ -2,6 +2,7 @@ package com.example.midipack.client;
 
 import com.example.midipack.MidiPackMod;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -26,8 +27,12 @@ public final class MidiPackClient implements ClientModInitializer {
         openScreen = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.midipack.open", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_M, "category.midipack"));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            while (openScreen.wasPressed()) client.setScreen(new MidiPackScreen());
+            while (openScreen.wasPressed()) {
+                ClientMusicController.ensureInitialized();
+                client.setScreen(new MidiPackScreen());
+            }
         });
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> ClientMusicController.dispose());
     }
 
     public static void upload(String filename, byte[] data, BlockPos origin) {
@@ -37,7 +42,7 @@ public final class MidiPackClient implements ClientModInitializer {
     private static void uploadOnClientThread(String filename, byte[] data, BlockPos origin) {
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.getNetworkHandler() == null) {
-            notifyUser("请先进入一个已启用 MIDI Pack 的世界或服务器。");
+            notifyUser("请先进入一个已启用 MIDI Pack 的世界或服务器（当前已加载至本地播放器）。");
             return;
         }
         if (data.length == 0 || data.length > MAX_MIDI_BYTES) {
