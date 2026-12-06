@@ -27,9 +27,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.6"
-      - name: Build Fabric mod
+      - name: Test and build Fabric mod
         working-directory: fabric-mod
-        run: gradle build --no-daemon
+        run: ./gradlew test build --no-daemon
       - name: Upload mod jar
         uses: actions/upload-artifact@v4
         with:

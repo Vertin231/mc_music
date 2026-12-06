@@ -3,7 +3,7 @@
   "id": "midipack",
   "version": "${version}",
   "name": "MIDI Pack",
-  "description": "Import MIDI files and generate Minecraft datapacks with playsound, note-block, or experimental local SoundFont playback.",
+  "description": "Unified Minecraft MIDI music system with exact rational timing, multi-SoundFont (SF2/SF3/SFZ) client synthesizer, per-track instrument mapping, playsound, and synchronized redstone note-block datapacks.",
   "authors": ["mc_music contributors"],
   "environment": "*",
   "entrypoints": {

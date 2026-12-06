@@ -1,66 +1,46 @@
-# MIDI Pack — Fabric 1.20.4 (0.1.6)
+# MIDI Pack — Fabric 1.20.4 (0.2.0)
 
-MIDI Pack is a client GUI and server-side MIDI-to-datapack importer for Minecraft Java 1.20.4, Fabric, and Java 17.
+MIDI Pack (`midipack`) is a unified Minecraft MIDI music system for **Minecraft Java 1.20.4**, **Fabric Loader 0.15+**, and **Java 17**.
 
-## Features
+## Key Features in 0.2.0
 
-- Press **M** to open the in-game MIDI Pack screen.
-- Enter a custom X/Y/Z placement origin, or use the current player block position.
-- Browse and import .mid / .midi files using the in-game file browser. The default folder is `<game directory>/music`; you can navigate folders or paste an absolute file/folder path. No AWT desktop dialog is used.
-- Transfer the selected file and placement coordinates to the integrated or dedicated server using a Fabric custom payload.
-- Parse Standard MIDI Format 0/1 with Java's built-in `javax.sound.midi`, including PPQ tempo changes and GM program changes.
-- Retain source Track and MIDI Channel. Physical parts are split by **Track + Channel**.
-- Generate two datapacks:
-  - **playsound** — maps MIDI pitches to note-block sound events; velocity controls volume.
-  - **physical note blocks** — builds an actual redstone repeater chain with redstone dust branches and note blocks. No per-note `setblock redstone_block` commands are used.
-- Every Track + Channel gets an independent physical lane. Simultaneous notes in a chord are powered in parallel by one dust branch.
-- Play and Stop controls are available for generated datapack playback.\n- **Local SoundFont player (experimental):** load an SF2 bank and MIDI file by path, play locally, stop, and set volume. It does not generate blocks or stream audio to other players. Runtime SoundFont support depends on the Java Sound synthesizer provider.
+- **Unified Music Data Layer & Exact Timing**
+  - Parses Standard MIDI Format 0/1 (PPQ) into an immutable `Score` using exact `Rational` beats and a piecewise-linear `TempoMap` (supporting mid-song tempo changes and time signatures without cumulative floating-point drift).
+  - Retains full `0..127` MIDI pitches, velocity, release velocity, `Bank Select (CC0/CC32)`, `Program Change`, `Pitch Bend`, `Channel 10` percussion, and `CC64` Sustain Pedal (preserving both key-release and pedal-sustained audible durations).
+- **Third-Party SoundFont & Sample Library (`SF2` / `SF3` / `SFZ`)**
+  - Place user-imported soundbanks under `<gameDir>/config/midipack/soundfonts/` (supports nested categories like `piano/`, `orchestra/`, `synth/`).
+  - Supports **SF2** (native Java Sound Gervill), **SF3** (Ogg Vorbis decoded via Minecraft's built-in LWJGL `STBVorbis`), and **SFZ** (pure-Java WAV/OGG multi-region sample synthesizer).
+  - Each loaded soundbank runs in an isolated slot, allowing **different MIDI Tracks/Parts to play through different SoundFonts simultaneously** with zero bank/program collisions.
+  - Inspects Preset lists, real sampled key ranges (`lokey..hikey`) vs playable `0..127` range, and copyright/license metadata asynchronously without blocking the Minecraft render thread.
+- **Unified Multi-Backend Playback & Export**
+  - **SoundFont / Sample (Client)**: real-time polyphonic playback with velocity, sustain pedal, pitch bend, mute/solo, seekable progress bar, and per-track instrument routing.
+  - **Minecraft Playsound**: live client preview and balanced binary-tree datapack export with expanded 16-instrument GM mapping and explicit out-of-range pitch policies (`OCTAVE_FOLD`, `CLAMP`, `DROP`, `STRICT`).
+  - **Physical Note Blocks (Redstone Datapack)**:
+    - Synchronized start pulse across **all** `Track + Channel` lanes (`play.mcfunction` / `tick.mcfunction` / `stop.mcfunction`).
+    - Parallel chord branches powered via transverse redstone dust bus + `minecraft:target` couplers directly adjacent to `note_block`s (no branch repeaters, zero extra delay, air clearance maintained above note blocks, stone support beneath gravity bases like sand).
+    - Indicator redstone lamps beneath the center dust bus (zero cross-lane crosstalk).
+    - Global even-game-tick timeline alignment to prevent cumulative cross-lane drift.
+- **In-Game GUI (Press `M`)**
+  - Unified control center with live clickable progress/seek bar, backend switch, volume control, paginated/mouse-wheel scrollable file browser (plus optional LWJGL `TinyFileDialogs` OS dialog; zero AWT), SoundFont Library screen with preset auditioning, and per-Track Mapping screen.
 
-## Physical redstone layout
+## SoundFont Licensing Policy
 
-The selected origin `(x, y, z)` is the support block beneath the first repeater of the first lane.
+No third-party copyrighted soundbanks are bundled in this mod. Users supply their own local `.sf2`, `.sf3`, or `.sfz` files inside `<gameDir>/config/midipack/soundfonts/`. Metadata inspection surfaces `INAM`, `IENG`, and `ICOP` fields where present.
 
-- The first repeater is at `(x, y+1, z)`, facing +X.
-- A single redstone-block pulse at `(x-1, y+1, z)` starts the physical chain. The datapack removes this input block after 2 game ticks; all subsequent note triggers are carried by repeaters and redstone dust.
-- Repeaters are placed every 3 blocks along +X. Their delay settings encode the elapsed time between MIDI event groups; long gaps use additional repeater stages.
-- A powered relay block and dust branches trigger the note blocks. Each note block has its own instrument-base block, so transparent instrument bases such as glass do not interrupt the redstone signal.
-- Parts are laid out in parallel along +Z. Lane spacing expands to accommodate the largest chord in the imported file.
-- Chords of up to **28 simultaneous notes** are supported (14 dust branches on each side of the lane).
+## Build & Test
 
-### Timing limits
-
-Vanilla repeaters have settings of 1–4 redstone ticks, equivalent to 2–8 Minecraft game ticks. To ensure a pulse can turn off before the next one arrives, the input pulse is held for 4 game ticks and the physical backend enforces at least **6 game ticks (300 ms)** between distinct event groups in the same part. Gaps are rounded upward to an even number of game ticks; longer gaps are represented by multiple repeaters. Fast MIDI passages can therefore be stretched. The playsound backend retains its separate game-tick scheduler and is not subject to this physical-circuit quantization.
-
-Vanilla note blocks are one-shot/percussive. MIDI note-off duration and velocity cannot be represented by the physical note-block backend. GM programs are approximated by vanilla note-block timbres, and pitches are folded into the vanilla note-block range.
-
-## Limits
-
-- MIDI upload: 512 KiB.
-- Maximum physical note events: 25,000.
-- Maximum generated repeaters: 50,000 total.
-- Maximum Track + Channel lanes: 64.
-- Maximum simultaneous chord size: 28 notes.
-- Only PPQ-timed Standard MIDI Format 0/1 files are supported; SMPTE time division is rejected.
-
-## Build
-
-Requirements: JDK 17 and Gradle 8.6.
+Requires **Java 17** (uses included Gradle 8.6 wrapper):
 
 ```powershell
-gradle build --no-daemon
+cd fabric-mod
+.\gradlew.bat test build --no-daemon
 ```
 
-The mod jars are written to `build/libs/`.
+Mod JARs are written to `fabric-mod/build/libs/midipack-0.2.0.jar`.
 
-## Install and use
+## Install
 
-1. Install Fabric Loader for Minecraft 1.20.4 and Fabric API.
-2. Copy `midipack-0.1.6.jar` into the instance's `mods` directory.
-3. Start a world or join a server with this mod installed on the server. The importing player must have operator permission level 2.
-4. Press **M** and set the origin coordinates, or use the current player position.
-5. Click **Import MIDI**, select a .mid / .midi file, and import it.
-6. Run the generated function shown in chat, or use the GUI's Play control.\n7. For experimental local audio, open **Local SoundFont player** and enter paths to an SF2 and MIDI file, load them, then use Play locally.
-
-**Important:** back up the world and choose a clear build area. The setup function uses `setblock ... keep`, so it will not overwrite existing blocks, but any occupied position can prevent part of the circuit from being placed. The redstone input block at `(x-1, y+1, z)` is replaced when playback starts.
-
-Stopping removes the input pulse source. A pulse that has already entered a repeater chain may continue through the remaining stages, so a few in-flight notes can still play after Stop is pressed.
+1. Install **Fabric Loader** (`>=0.15.0`) and **Fabric API** for **Minecraft 1.20.4**.
+2. Copy `midipack-0.2.0.jar` into `<gameDir>/mods/`.
+3. Optional: place `.sf2` / `.sf3` / `.sfz` files into `<gameDir>/config/midipack/soundfonts/` and `.mid` / `.midi` files into `<gameDir>/music/`.
+4. Launch Minecraft 1.20.4 and press **M** to open the MIDI Pack Music System.
