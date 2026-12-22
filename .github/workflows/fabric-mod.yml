@@ -29,7 +29,14 @@ jobs:
           gradle-version: "8.6"
       - name: Test and build Fabric mod
         working-directory: fabric-mod
-        run: ./gradlew test build --no-daemon
+        run: ./gradlew test build --no-daemon --info
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: fabric-mod/build/test-results/
+          if-no-files-found: ignore
       - name: Upload mod jar
         uses: actions/upload-artifact@v4
         with:
